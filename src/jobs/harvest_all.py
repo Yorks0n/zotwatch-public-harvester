@@ -6,6 +6,8 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 
+import httpx
+
 from src.db.client import get_supabase_client
 from src.db.queries import default_window_start
 from src.db.queries import fetch_enabled_sources
@@ -35,6 +37,8 @@ from src.normalize.models import NormalizedWork
 STALE_RUNNING_THRESHOLD = timedelta(hours=2)
 PAUSED_SOURCES = {"openalex"}
 CROSSREF_SAMPLE_LOOKBACK = timedelta(days=1)
+ARXIV_OVERLAP_LOOKBACK = timedelta(days=1)
+ARXIV_MAX_LOOKBACK = timedelta(days=7)
 
 
 @dataclass(frozen=True)
@@ -153,6 +157,8 @@ def run_harvest_all() -> HarvestResult:
 
 def _safe_error(exc: Exception) -> str:
     # Never persist upstream response content, URLs, or exception messages.
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return f"{type(exc).__name__}:{exc.response.status_code}"
     return type(exc).__name__
 
 
@@ -305,11 +311,11 @@ def _run_openalex_harvest(*, client, fetcher: OpenAlexFetcher, cursor_key: str) 
 def _run_arxiv_harvest(*, client, fetcher: ArxivFetcher, cursor_key: str) -> None:
     window_end = datetime.now(UTC)
     cursor_value = get_source_cursor(client, fetcher.source_name, cursor_key=cursor_key)
-    window_start = (
-        datetime.fromisoformat(cursor_value.replace("Z", "+00:00"))
-        if cursor_value
-        else default_window_start(hours=24)
-    )
+    prior_cursor = _parse_iso_datetime(cursor_value) if cursor_value else None
+    if prior_cursor is None:
+        prior_cursor = window_end - ARXIV_OVERLAP_LOOKBACK
+    lookback_start = min(prior_cursor, window_end - ARXIV_OVERLAP_LOOKBACK)
+    window_start = max(lookback_start, window_end - ARXIV_MAX_LOOKBACK)
     run_id = _prepare_fetch_run(
         client=client,
         source=fetcher.source_name,
@@ -592,20 +598,34 @@ def _normalize_openalex_item(item: dict[str, object]) -> NormalizedWork | None:
 
 def _normalize_arxiv_item(item: dict[str, object]) -> NormalizedWork | None:
     title = _optional_str(item.get("title"))
-    source_identifier = _extract_arxiv_identifier(_optional_str(item.get("id")))
+    source_identifier = _extract_arxiv_identifier(
+        _optional_str(item.get("arxiv_id")) or _optional_str(item.get("id"))
+    )
     if not title or not source_identifier:
         return None
+    doi = canonicalize_doi(_optional_str(item.get("doi")))
     authors = item.get("authors") if isinstance(item.get("authors"), list) else []
     published_at = _parse_iso_datetime(_optional_str(item.get("published")))
     updated_at = _optional_str(item.get("updated"))
     primary_category = _optional_str(item.get("primary_category"))
+    categories = item.get("categories") if isinstance(item.get("categories"), list) else None
+    datestamp = _optional_str(item.get("datestamp"))
     url = _optional_str(item.get("url")) or _optional_str(item.get("id"))
     abstract = _optional_str(item.get("summary"))
+
+    extra: dict[str, object] = {
+        "updated_at": updated_at,
+        "primary_category": primary_category,
+    }
+    if categories:
+        extra["categories"] = [str(cat) for cat in categories if str(cat).strip()]
+    if datestamp:
+        extra["datestamp"] = datestamp
 
     return NormalizedWork(
         source="arxiv",
         source_identifier=source_identifier,
-        canonical_doi=None,
+        canonical_doi=doi,
         title=title,
         abstract=abstract,
         authors=[str(author) for author in authors],
@@ -615,7 +635,7 @@ def _normalize_arxiv_item(item: dict[str, object]) -> NormalizedWork | None:
         is_preprint=True,
         language=None,
         metrics={},
-        extra={"updated_at": updated_at, "primary_category": primary_category},
+        extra=extra,
         content_hash=build_content_hash(source_identifier, title, authors[0] if authors else None),
         is_candidate_public=True,
         quality_flags=[],
