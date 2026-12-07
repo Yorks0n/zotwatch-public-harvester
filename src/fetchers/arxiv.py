@@ -1,92 +1,253 @@
 from __future__ import annotations
 
 from datetime import UTC
+from datetime import date
 from datetime import datetime
+from datetime import timedelta
+import os
+import re
+import time
 from xml.etree import ElementTree
 
 import httpx
 
 from src.fetchers.base import BaseFetcher, FetchWindow
+from src.fetchers.http import InvalidXmlResponseError
+from src.fetchers.http import UpstreamUnavailableError
 from src.fetchers.http import get_with_retries
+
+
+OAI_NS = {
+    "oai": "http://www.openarchives.org/OAI/2.0/",
+    "arxiv": "http://arxiv.org/OAI/arXiv/",
+}
+MODERN_ARXIV_ID_RE = re.compile(r"^(\d{2})(\d{2})\.\d{4,5}(?:v\d+)?$")
 
 
 class ArxivFetcher(BaseFetcher):
     source_name = "arxiv"
+    base_url = "https://oaipmh.arxiv.org"
+    page_delay_seconds = 3.0
+    max_pages = 30
+    max_record_age_days = 30
+    request_attempts = 5
+    retry_backoff_seconds = 5.0
+    max_retry_backoff_seconds = 60.0
+    xml_parse_attempts = 3
 
     def fetch(self, window: FetchWindow) -> list[dict[str, object]]:
-        start = 0
-        max_results = 100
+        reference_date = _to_utc_date(window.end)
+        params: dict[str, str] = {
+            "verb": "ListRecords",
+            "metadataPrefix": "arXiv",
+            "from": _format_oai_date(window.start),
+            "until": _format_oai_date(window.end),
+        }
         entries: list[dict[str, object]] = []
-        query = (
-            "submittedDate:["
-            f"{_format_arxiv_datetime(window.start)} TO {_format_arxiv_datetime(window.end)}"
-            "]"
-        )
+        seen_tokens: set[str] = set()
 
-        with httpx.Client(base_url="https://export.arxiv.org", timeout=30.0) as client:
-            while True:
-                response = get_with_retries(
-                    client,
-                    "/api/query",
-                    params={
-                        "search_query": query,
-                        "start": str(start),
-                        "max_results": str(max_results),
-                        "sortBy": "submittedDate",
-                        "sortOrder": "descending",
-                    },
+        with httpx.Client(
+            base_url=self.base_url,
+            headers={"User-Agent": _build_user_agent()},
+            timeout=60.0,
+        ) as client:
+            for page in range(1, self.max_pages + 1):
+                if page > 1 and self.page_delay_seconds > 0:
+                    time.sleep(self.page_delay_seconds)
+                root = self._fetch_oai_page_xml(client, params=params, page=page)
+                batch, next_token = _parse_oai_page(
+                    root,
+                    reference_date=reference_date,
+                    max_record_age_days=self.max_record_age_days,
                 )
-                batch = _parse_arxiv_feed(response.text)
-                if not batch:
-                    break
                 entries.extend(batch)
-                if len(batch) < max_results:
+                if not next_token:
                     break
-                start += max_results
+                if next_token in seen_tokens:
+                    raise UpstreamUnavailableError(
+                        f"arxiv OAI-PMH returned repeated resumptionToken page={page}"
+                    )
+                seen_tokens.add(next_token)
+                params = {
+                    "verb": "ListRecords",
+                    "resumptionToken": next_token,
+                }
+            else:
+                raise UpstreamUnavailableError(
+                    f"arxiv OAI-PMH exceeded max_pages={self.max_pages}"
+                )
 
         return entries
 
+    def _fetch_oai_page_xml(
+        self,
+        client: httpx.Client,
+        *,
+        params: dict[str, str],
+        page: int,
+    ) -> ElementTree.Element:
+        last_error: Exception | None = None
+        for attempt in range(1, self.xml_parse_attempts + 1):
+            response = get_with_retries(
+                client,
+                "/oai",
+                params=params,
+                attempts=self.request_attempts,
+                backoff_seconds=self.retry_backoff_seconds,
+                max_backoff_seconds=self.max_retry_backoff_seconds,
+            )
+            try:
+                return ElementTree.fromstring(response.text)
+            except ElementTree.ParseError as exc:
+                last_error = InvalidXmlResponseError(
+                    f"arxiv OAI-PMH returned invalid XML page={page} "
+                    f"status={response.status_code} bytes={len(response.content)}"
+                )
+                if attempt >= self.xml_parse_attempts:
+                    raise UpstreamUnavailableError(
+                        f"arxiv OAI-PMH invalid XML page={page}"
+                    ) from last_error
+                time.sleep(
+                    min(
+                        self.retry_backoff_seconds * (2 ** (attempt - 1)),
+                        self.max_retry_backoff_seconds,
+                    )
+                )
+        raise UpstreamUnavailableError(f"arxiv OAI-PMH failed page={page}") from last_error
 
-def _parse_arxiv_feed(xml_text: str) -> list[dict[str, object]]:
-    root = ElementTree.fromstring(xml_text)
-    ns = {
-        "atom": "http://www.w3.org/2005/Atom",
-        "arxiv": "http://arxiv.org/schemas/atom",
-    }
+
+def _parse_oai_page(
+    root: ElementTree.Element,
+    *,
+    reference_date: date,
+    max_record_age_days: int,
+) -> tuple[list[dict[str, object]], str | None]:
+    error = root.find("oai:error", OAI_NS)
+    if error is not None:
+        code = (error.attrib.get("code") or "unknown").strip()
+        if code == "noRecordsMatch":
+            return [], None
+        raise UpstreamUnavailableError(f"arxiv OAI-PMH error code={code}")
+
+    list_records = root.find("oai:ListRecords", OAI_NS)
+    if list_records is None:
+        raise UpstreamUnavailableError("arxiv OAI-PMH response missing ListRecords")
+
     entries: list[dict[str, object]] = []
-    for entry in root.findall("atom:entry", ns):
-        authors = [
-            author.findtext("atom:name", default="", namespaces=ns).strip()
-            for author in entry.findall("atom:author", ns)
-            if author.findtext("atom:name", default="", namespaces=ns).strip()
-        ]
-        primary_category = entry.find("arxiv:primary_category", ns)
-        alternate_link = None
-        for link in entry.findall("atom:link", ns):
-            if link.attrib.get("rel") == "alternate":
-                alternate_link = link.attrib.get("href")
-                break
+    for record in list_records.findall("oai:record", OAI_NS):
+        header = record.find("oai:header", OAI_NS)
+        if header is None or header.attrib.get("status") == "deleted":
+            continue
+        metadata = record.find("oai:metadata/arxiv:arXiv", OAI_NS)
+        if metadata is None:
+            continue
+
+        arxiv_id = metadata.findtext("arxiv:id", default="", namespaces=OAI_NS).strip()
+        if not arxiv_id:
+            continue
+        created = metadata.findtext("arxiv:created", default="", namespaces=OAI_NS).strip()
+        if not _is_recent_arxiv_record(
+            arxiv_id=arxiv_id,
+            created=created,
+            reference_date=reference_date,
+            max_age_days=max_record_age_days,
+        ):
+            continue
+
+        datestamp = header.findtext("oai:datestamp", default="", namespaces=OAI_NS).strip()
+        updated = metadata.findtext("arxiv:updated", default="", namespaces=OAI_NS).strip()
+        categories = metadata.findtext("arxiv:categories", default="", namespaces=OAI_NS).split()
+        primary_category = categories[0] if categories else None
+        doi_tokens = metadata.findtext("arxiv:doi", default="", namespaces=OAI_NS).split()
+        doi = doi_tokens[0] if doi_tokens else None
+        authors = _parse_oai_authors(metadata)
+        url = f"https://arxiv.org/abs/{arxiv_id}"
 
         entries.append(
             {
-                "id": entry.findtext("atom:id", default="", namespaces=ns).strip(),
-                "title": _clean_text(entry.findtext("atom:title", default="", namespaces=ns)),
-                "summary": _clean_text(entry.findtext("atom:summary", default="", namespaces=ns)),
+                "id": url,
+                "arxiv_id": arxiv_id,
+                "title": _clean_text(metadata.findtext("arxiv:title", default="", namespaces=OAI_NS)),
+                "summary": _clean_text(metadata.findtext("arxiv:abstract", default="", namespaces=OAI_NS)),
                 "authors": authors,
-                "published": entry.findtext("atom:published", default="", namespaces=ns).strip(),
-                "updated": entry.findtext("atom:updated", default="", namespaces=ns).strip(),
-                "primary_category": primary_category.attrib.get("term") if primary_category is not None else None,
-                "url": alternate_link or entry.findtext("atom:id", default="", namespaces=ns).strip(),
+                "published": created or datestamp,
+                "updated": updated or datestamp,
+                "datestamp": datestamp or None,
+                "primary_category": primary_category,
+                "categories": categories,
+                "doi": doi,
+                "url": url,
             }
         )
-    return entries
+
+    resumption = list_records.find("oai:resumptionToken", OAI_NS)
+    next_token = resumption.text.strip() if resumption is not None and resumption.text else None
+    return entries, next_token or None
+
+
+def _parse_oai_authors(metadata: ElementTree.Element) -> list[str]:
+    authors: list[str] = []
+    for author in metadata.findall("arxiv:authors/arxiv:author", OAI_NS):
+        forenames = _clean_text(author.findtext("arxiv:forenames", default="", namespaces=OAI_NS))
+        keyname = _clean_text(author.findtext("arxiv:keyname", default="", namespaces=OAI_NS))
+        suffix = _clean_text(author.findtext("arxiv:suffix", default="", namespaces=OAI_NS))
+        full_name = " ".join(part for part in (forenames, keyname, suffix) if part).strip()
+        if full_name:
+            authors.append(full_name)
+    return authors
+
+
+def _is_recent_arxiv_record(
+    *,
+    arxiv_id: str,
+    created: str,
+    reference_date: date,
+    max_age_days: int,
+) -> bool:
+    cutoff = reference_date - timedelta(days=max_age_days)
+    created_date = _parse_iso_date(created)
+    if created_date is None or created_date < cutoff:
+        return False
+
+    match = MODERN_ARXIV_ID_RE.match(arxiv_id)
+    if not match:
+        # Exclude legacy pre-2007 archive/YYMMNNN back-catalog updates.
+        return False
+    id_year = 2000 + int(match.group(1))
+    id_month = int(match.group(2))
+    if not (1 <= id_month <= 12):
+        return False
+    return (id_year, id_month) >= (cutoff.year, cutoff.month)
+
+
+def _parse_iso_date(value: str) -> date | None:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+
+
+def _build_user_agent() -> str:
+    contact = (
+        os.environ.get("ARXIV_MAILTO", "").strip()
+        or os.environ.get("CROSSREF_MAILTO", "").strip()
+    )
+    if contact:
+        return f"zotwatch-public-harvester/0.1 (+mailto:{contact})"
+    return "zotwatch-public-harvester/0.1"
 
 
 def _clean_text(value: str) -> str:
     return " ".join(value.split()).strip()
 
 
-def _format_arxiv_datetime(value: datetime | None) -> str:
+def _to_utc_date(value: datetime | None) -> date:
     if value is None:
         value = datetime.now(UTC)
-    return value.astimezone(UTC).strftime("%Y%m%d%H%M")
+    return value.astimezone(UTC).date()
+
+
+def _format_oai_date(value: datetime | None) -> str:
+    return _to_utc_date(value).isoformat()
