@@ -12,9 +12,9 @@ from xml.etree import ElementTree
 import httpx
 
 from src.fetchers.base import BaseFetcher, FetchWindow
-from src.fetchers.http import InvalidXmlResponseError
+from src.fetchers.http import RETRYABLE_STATUS_CODES
 from src.fetchers.http import UpstreamUnavailableError
-from src.fetchers.http import get_with_retries
+from src.fetchers.http import parse_retry_after_seconds
 
 
 OAI_NS = {
@@ -27,13 +27,11 @@ MODERN_ARXIV_ID_RE = re.compile(r"^(\d{2})(\d{2})\.\d{4,5}(?:v\d+)?$")
 class ArxivFetcher(BaseFetcher):
     source_name = "arxiv"
     base_url = "https://oaipmh.arxiv.org"
-    page_delay_seconds = 3.0
+    page_delay_seconds = 10.0
     max_pages = 30
     max_record_age_days = 30
     request_attempts = 5
-    retry_backoff_seconds = 5.0
-    max_retry_backoff_seconds = 60.0
-    xml_parse_attempts = 3
+    fetch_budget_seconds = 20 * 60
 
     def fetch(self, window: FetchWindow) -> list[dict[str, object]]:
         reference_date = _to_utc_date(window.end)
@@ -46,15 +44,17 @@ class ArxivFetcher(BaseFetcher):
         entries: list[dict[str, object]] = []
         seen_tokens: set[str] = set()
 
+        deadline = time.monotonic() + self.fetch_budget_seconds
         with httpx.Client(
             base_url=self.base_url,
             headers={"User-Agent": _build_user_agent()},
-            timeout=60.0,
         ) as client:
             for page in range(1, self.max_pages + 1):
                 if page > 1 and self.page_delay_seconds > 0:
                     time.sleep(self.page_delay_seconds)
-                root = self._fetch_oai_page_xml(client, params=params, page=page)
+                root = self._fetch_oai_page_xml(
+                    client, params=params, page=page, deadline=deadline
+                )
                 batch, next_token = _parse_oai_page(
                     root,
                     reference_date=reference_date,
@@ -85,35 +85,50 @@ class ArxivFetcher(BaseFetcher):
         *,
         params: dict[str, str],
         page: int,
+        deadline: float,
     ) -> ElementTree.Element:
-        last_error: Exception | None = None
-        for attempt in range(1, self.xml_parse_attempts + 1):
-            response = get_with_retries(
-                client,
-                "/oai",
-                params=params,
-                attempts=self.request_attempts,
-                backoff_seconds=self.retry_backoff_seconds,
-                max_backoff_seconds=self.max_retry_backoff_seconds,
-            )
+        # Share one retry budget across transport, HTTP and malformed responses.
+        for attempt in range(1, self.request_attempts + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise UpstreamUnavailableError(f"arxiv fetch budget exhausted page={page}")
+            delay = min(30 * 2 ** (attempt - 1), 300)
             try:
+                response = client.get(
+                    "/oai", params=params,
+                    timeout=httpx.Timeout(min(15, remaining), read=min(120, remaining)),
+                )
+                response.raise_for_status()
                 return ElementTree.fromstring(response.text)
-            except ElementTree.ParseError as exc:
-                last_error = InvalidXmlResponseError(
-                    f"arxiv OAI-PMH returned invalid XML page={page} "
-                    f"status={response.status_code} bytes={len(response.content)}"
-                )
-                if attempt >= self.xml_parse_attempts:
-                    raise UpstreamUnavailableError(
-                        f"arxiv OAI-PMH invalid XML page={page}"
-                    ) from last_error
-                time.sleep(
-                    min(
-                        self.retry_backoff_seconds * (2 ** (attempt - 1)),
-                        self.max_retry_backoff_seconds,
-                    )
-                )
-        raise UpstreamUnavailableError(f"arxiv OAI-PMH failed page={page}") from last_error
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status not in RETRYABLE_STATUS_CODES:
+                    raise
+                reason = f"HTTP_{status}"
+                retry_after = parse_retry_after_seconds(exc.response.headers.get("retry-after"))
+                if retry_after is not None:
+                    # Never shorten an upstream cooldown to fit our budget.
+                    delay = max(self.page_delay_seconds, retry_after)
+                elif status in {429, 503}:
+                    delay = min(2 * delay, 300)
+                error = exc
+            except httpx.TransportError as exc:
+                reason = type(exc).__name__
+                error = exc
+            except ElementTree.ParseError:
+                reason = "invalid_xml"
+                error = UpstreamUnavailableError(f"arxiv OAI-PMH invalid XML page={page}")
+
+            retry = attempt < self.request_attempts and time.monotonic() + delay < deadline
+            print(
+                f"[arxiv] page={page} attempt={attempt} error={reason} "
+                f"retry_in_seconds={delay if retry else 'none'}",
+                flush=True,
+            )
+            if not retry:
+                raise error
+            time.sleep(delay)
+        raise UpstreamUnavailableError(f"arxiv OAI-PMH failed page={page}")
 
 
 def _parse_oai_page(

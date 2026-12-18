@@ -139,7 +139,7 @@ python -m src.main cleanup
 The current implementation runs:
 
 - `crossref`: at most 1,000 recently indexed works per run, sorted by Crossref `indexed` time descending; the filter starts at the later of the previous sample timestamp and 24 hours ago. This is a **sample**, not complete coverage of all Crossref changes in the window.
-- `arxiv`: incremental fetch by `submittedDate` window
+- `arxiv`: OAI-PMH datestamp windows with a one-day overlap and seven-day maximum lookback. Pages are spaced 10 seconds apart. Each page gets up to five attempts within a shared 20-minute fetch budget. A longer Retry-After stops the fetch without advancing the cursor.
 - `biorxiv`: incremental fetch by date-window details API
 - `medrxiv`: incremental fetch by date-window details API
 

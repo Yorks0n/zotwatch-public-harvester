@@ -16,10 +16,6 @@ class InvalidJsonResponseError(RuntimeError):
     """The upstream returned a successful HTTP response that was not JSON."""
 
 
-class InvalidXmlResponseError(RuntimeError):
-    """The upstream returned a successful HTTP response that was not valid XML."""
-
-
 class UpstreamUnavailableError(RuntimeError):
     """A source could not be read after its bounded retry budget."""
 

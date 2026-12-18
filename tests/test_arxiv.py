@@ -134,7 +134,7 @@ class ArxivOaiFetcherTests(unittest.TestCase):
         )
         self.assertEqual(requests[1][0], {"verb": "ListRecords", "resumptionToken": "tok-2"})
         self.assertIn("zotwatch-public-harvester/0.1 (+mailto:ops@example.org)", requests[0][1])
-        self.assertEqual(sleeps, [3.0])
+        self.assertEqual(sleeps, [10.0])
 
         self.assertEqual([row["arxiv_id"] for row in rows], ["2612.00070", "2612.00123"])
         first = rows[0]
@@ -190,6 +190,37 @@ class ArxivOaiFetcherTests(unittest.TestCase):
         self.assertEqual(calls, 4)
         self.assertEqual(len(rows), 1)
         self.assertEqual(sleeps[0], 12.0)
+
+    def test_rate_limit_and_timeout_retry_only_current_page(self):
+        requests = []
+
+        def handler(request):
+            requests.append(dict(request.url.params))
+            self.assertEqual(request.extensions["timeout"]["read"], 120)
+            if len(requests) == 1:
+                return httpx.Response(200, text=oai_response("", resumption_token="private"))
+            if len(requests) == 2:
+                return httpx.Response(429)
+            if len(requests) == 3:
+                raise httpx.ReadTimeout("private")
+            return httpx.Response(200, text=oai_response(""))
+
+        with patch("builtins.print") as log:
+            _, sleeps = self.fetch_with(handler)
+        self.assertEqual(sleeps, [10, 60, 60])
+        self.assertEqual(requests[1:], [{"verb": "ListRecords", "resumptionToken": "private"}] * 3)
+        self.assertNotIn("private", str(log.call_args_list))
+
+    def test_long_retry_after_is_respected_or_stops_without_retry(self):
+        responses = iter([
+            httpx.Response(429, headers={"Retry-After": "180"}),
+            httpx.Response(200, text=oai_response("")),
+        ])
+        _, sleeps = self.fetch_with(lambda request: next(responses))
+        self.assertEqual(sleeps, [180])
+        responses = iter([httpx.Response(429, headers={"Retry-After": "3600"})])
+        with self.assertRaises(httpx.HTTPStatusError):
+            self.fetch_with(lambda request: next(responses))
 
     def test_repeated_resumption_token_raises(self):
         page_xml = oai_response(
