@@ -66,12 +66,13 @@ class H2Tests(unittest.TestCase):
             result = harvest_all.run_harvest_all()
         return result, attempted
 
-    def test_all_enabled_succeed_and_disabled_paused_skipped(self):
-        result, attempted = self.invoke(["crossref", "arxiv", "openalex"])
+    def test_paused_sources_are_skipped_even_when_enabled_in_database(self):
+        result, attempted = self.invoke(["crossref", "arxiv", "biorxiv", "medrxiv", "openalex"])
         self.assertEqual(result.status, "success")
-        self.assertEqual(attempted, ["crossref", "arxiv"])
-        self.assertEqual(result.skipped, ("biorxiv", "medrxiv", "openalex"))
+        self.assertEqual(attempted, ["crossref", "biorxiv", "medrxiv"])
+        self.assertEqual(result.skipped, ("arxiv", "openalex"))
 
+    @patch.object(harvest_all, "PAUSED_SOURCES", {"openalex"})
     def test_failure_does_not_stop_later_sources(self):
         result, attempted = self.invoke(["crossref", "arxiv", "biorxiv"], failures={"crossref"})
         self.assertEqual(result.status, "partial_failed")
@@ -87,6 +88,7 @@ class H2Tests(unittest.TestCase):
         self.assertEqual(result.succeeded, ("crossref", "medrxiv"))
         self.assertEqual(attempted, ["crossref", "biorxiv", "medrxiv"])
 
+    @patch.object(harvest_all, "PAUSED_SOURCES", {"openalex"})
     def test_both_enabled_preprint_sources_fail_without_hiding_failure(self):
         result, attempted = self.invoke(
             ["crossref", "arxiv", "biorxiv", "medrxiv"],
@@ -150,12 +152,14 @@ class H2Tests(unittest.TestCase):
         self.assertNotIn("<html>", log)
         self.assertNotIn("body_prefix", log)
 
+    @patch.object(harvest_all, "PAUSED_SOURCES", {"openalex"})
     def test_all_fail_and_zero_attempts_fail(self):
         result, attempted = self.invoke(["crossref", "arxiv"], failures={"crossref", "arxiv"})
         self.assertEqual(result.status, "failed")
         self.assertEqual(attempted, ["crossref", "arxiv"])
         self.assertEqual(self.invoke([])[0].status, "failed")
 
+    @patch.object(harvest_all, "PAUSED_SOURCES", {"openalex"})
     def test_cleanup_failure_is_separate(self):
         result, attempted = self.invoke(["crossref", "arxiv"], failures={"crossref"}, cleanup_error=True)
         self.assertEqual(result.status, "failed")
@@ -193,6 +197,7 @@ class H2Tests(unittest.TestCase):
         self.assertEqual(db.runs[0]["error_summary"], "RuntimeError")
         self.assertEqual(db.cursor, before)
 
+    @patch.object(harvest_all, "PAUSED_SOURCES", {"openalex"})
     def test_crossref_failure_and_successful_sibling_keep_independent_runs_and_cursors(self):
         db = MultiSourceDatabase()
         original_cursor = db.cursors[("crossref", "updated_from")]
@@ -213,6 +218,7 @@ class H2Tests(unittest.TestCase):
         self.assertEqual(db.cursors[("crossref", "updated_from")], original_cursor)
         self.assertEqual(db.cursors[("arxiv", "updated_from")], "2026-03-02T00:00:00Z")
 
+    @patch.object(harvest_all, "PAUSED_SOURCES", {"openalex"})
     def test_cleanup_failure_does_not_rewrite_successful_source_run(self):
         db = MultiSourceDatabase()
         with patch.object(harvest_all, "get_supabase_client", return_value=db), patch.object(
