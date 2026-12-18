@@ -35,7 +35,7 @@ from src.normalize.models import NormalizedWork
 
 
 STALE_RUNNING_THRESHOLD = timedelta(hours=2)
-PAUSED_SOURCES = {"openalex"}
+PAUSED_SOURCES = {"arxiv", "openalex"}
 CROSSREF_SAMPLE_LOOKBACK = timedelta(days=1)
 ARXIV_OVERLAP_LOOKBACK = timedelta(days=1)
 ARXIV_MAX_LOOKBACK = timedelta(days=7)

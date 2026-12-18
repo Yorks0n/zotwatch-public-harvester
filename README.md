@@ -139,11 +139,12 @@ python -m src.main cleanup
 The current implementation runs:
 
 - `crossref`: at most 1,000 recently indexed works per run, sorted by Crossref `indexed` time descending; the filter starts at the later of the previous sample timestamp and 24 hours ago. This is a **sample**, not complete coverage of all Crossref changes in the window.
-- `arxiv`: OAI-PMH datestamp windows with a one-day overlap and seven-day maximum lookback. Pages are spaced 10 seconds apart. Each page gets up to five attempts within a shared 20-minute fetch budget. A longer Retry-After stops the fetch without advancing the cursor.
 - `biorxiv`: incremental fetch by date-window details API
 - `medrxiv`: incremental fetch by date-window details API
 
-`openalex` harvesting is currently paused and new OpenAlex records are not fetched or written during `harvest-all`.
+`arxiv` and `openalex` are paused. `harvest-all` skips both before creating fetch runs or updating cursors. Normal retention cleanup still applies.
+
+arXiv OAI-PMH returned repeated HTTP 429 responses and read timeouts on the first page. After recovery, remove `"arxiv"` from `PAUSED_SOURCES` in `src/jobs/harvest_all.py` and update the pause test. Automatic catch-up is limited to seven days, with a one-day overlap.
 
 ## GitHub Actions Setup
 
@@ -173,11 +174,10 @@ Recommended setup:
 The repository currently harvests these public sources:
 
 - `crossref`
-- `arxiv`
 - `biorxiv`
 - `medrxiv`
 
-`openalex` remains configured in `public.sources` for future re-enable, but it is currently paused.
+The pause in `harvest-all` takes precedence over `public.sources` settings.
 
 Each source writes to the same canonical `works` table and records operational metadata in `fetch_runs` and `source_cursors`.
 
